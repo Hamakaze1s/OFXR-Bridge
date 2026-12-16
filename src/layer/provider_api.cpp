@@ -2,6 +2,7 @@
 
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "xrfg/embedded_control.hpp"
+#include "xrfg/autonomous_control.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -345,6 +346,78 @@ extern "C" __declspec(dllexport) int OFXR_GetDlssGuideStatisticsV2(
         value.status = static_cast<std::uint32_t>(vectors.status);
         *output = value;
         return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" __declspec(dllexport) std::uint32_t OFXR_GetProviderApiVersionV3() noexcept {
+    return OFXR_PROVIDER_API_VERSION_V3;
+}
+
+extern "C" __declspec(dllexport) int OFXR_GetNeuralSnapshotV3(
+    OFXR_NeuralSnapshotV3* output) noexcept {
+    try {
+        if (output == nullptr ||
+            !valid_size(output->struct_size, sizeof(OFXR_NeuralSnapshotV3))) {
+            return 0;
+        }
+        const auto source = xrfg::autonomous::snapshot();
+        const auto& d = source.desired;
+        OFXR_NeuralSnapshotV3 value{};
+        value.desired.enabled = d.nr_enabled ? 1 : 0;
+        value.desired.preset = d.nr_preset;
+        value.desired.style = d.nr_style;
+        value.desired.intensity = d.nr_intensity;
+        value.desired.local_structure = d.nr_local_structure;
+        value.desired.local_tone = d.nr_local_tone;
+        value.desired.global_tone = d.nr_global_tone;
+        value.desired.skin_structure = d.nr_skin_structure;
+        value.desired.inject_point = d.nr_inject_point;
+        value.desired.working_scale = d.nr_working_scale;
+        value.desired.second_pass = d.nr_second_pass ? 1 : 0;
+        value.desired.foveated = d.foveated_nr ? 1 : 0;
+        value.desired.foveated_center_width = d.foveated_center_width;
+        value.desired.foveated_center_height = d.foveated_center_height;
+        value.desired.foveated_transition = d.foveated_transition;
+        value.revision = source.revision;
+        value.running = source.runtime.nr_running ? 1 : 0;
+        value.model_missing = source.runtime.nr_model_missing ? 1 : 0;
+        value.post_tonemap_fallback = source.runtime.nr_post_tonemap_fallback ? 1 : 0;
+        value.connected = source.connected ? 1 : 0;
+        *output = value;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" __declspec(dllexport) int OFXR_RequestNeuralSettingsV3(
+    const OFXR_NeuralSettingsV3* input) noexcept {
+    try {
+        if (input == nullptr ||
+            !valid_size(input->struct_size, sizeof(OFXR_NeuralSettingsV3))) {
+            return 0;
+        }
+        const auto base = xrfg::autonomous::snapshot().desired;
+        auto edited = base;
+        edited.nr_enabled = input->enabled != 0;
+        edited.nr_preset = input->preset;
+        edited.nr_style = input->style;
+        edited.nr_intensity = input->intensity;
+        edited.nr_local_structure = input->local_structure;
+        edited.nr_local_tone = input->local_tone;
+        edited.nr_global_tone = input->global_tone;
+        edited.nr_skin_structure = input->skin_structure;
+        edited.nr_inject_point = input->inject_point;
+        edited.nr_working_scale = input->working_scale;
+        edited.nr_second_pass = input->second_pass != 0;
+        edited.foveated_nr = input->foveated != 0;
+        edited.foveated_center_width = input->foveated_center_width;
+        edited.foveated_center_height = input->foveated_center_height;
+        edited.foveated_transition = input->foveated_transition;
+        // Same path as the menu: sanitizes, persists the profile and bumps the revision.
+        return xrfg::autonomous::request_changes(base, edited) ? 1 : 0;
     } catch (...) {
         return 0;
     }

@@ -9,6 +9,7 @@
 // publish inputs and send UI requests while both modules share one process.
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V1 = 1;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V2 = 2;
+constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V3 = 3;
 struct OFXR_ControlSettingsV1 {
     std::uint32_t struct_size{sizeof(OFXR_ControlSettingsV1)};
     std::int32_t enabled{1};
@@ -55,6 +56,38 @@ struct OFXR_ControlSnapshotV2 {
     std::uint32_t errors{};
     std::int32_t last_error{};
     std::uint32_t providers{};
+};
+
+// V3: Neural Rendering (DLSS NR) controls, so an in-game producer can drive the
+// same settings as the F10 menu. Requests go through the same persisted path.
+struct OFXR_NeuralSettingsV3 {
+    std::uint32_t struct_size{sizeof(OFXR_NeuralSettingsV3)};
+    std::int32_t enabled{};
+    std::int32_t preset{};          // 0 Default, 1 A, 2 B, 3 C
+    std::int32_t style{};
+    float intensity{1.F};
+    float local_structure{1.F};
+    float local_tone{1.F};
+    float global_tone{1.F};
+    float skin_structure{-1.F};
+    std::int32_t inject_point{2};   // 0 Before SR, 1 After SR, 2 Post-tonemap
+    float working_scale{1.F};
+    std::int32_t second_pass{};
+    std::int32_t foveated{};        // crop NR to the foveal region
+    float foveated_center_width{0.45F};
+    float foveated_center_height{0.45F};
+    float foveated_transition{0.10F};
+};
+
+struct OFXR_NeuralSnapshotV3 {
+    std::uint32_t struct_size{sizeof(OFXR_NeuralSnapshotV3)};
+    std::uint32_t api_version{OFXR_PROVIDER_API_VERSION_V3};
+    OFXR_NeuralSettingsV3 desired{};
+    std::uint64_t revision{};
+    std::int32_t running{};
+    std::int32_t model_missing{};
+    std::int32_t post_tonemap_fallback{};
+    std::int32_t connected{};
 };
 
 struct OFXR_DlssMotionVectorPublicationV1 {
@@ -206,6 +239,11 @@ OFXR_LAYER_API void OFXR_RetireDlssGuideStreamV2(
     std::uint64_t stream) noexcept;
 OFXR_LAYER_API int OFXR_GetDlssGuideStatisticsV2(
     OFXR_DlssGuideStatisticsV2* statistics) noexcept;
+OFXR_LAYER_API std::uint32_t OFXR_GetProviderApiVersionV3() noexcept;
+OFXR_LAYER_API int OFXR_GetNeuralSnapshotV3(
+    OFXR_NeuralSnapshotV3* snapshot) noexcept;
+OFXR_LAYER_API int OFXR_RequestNeuralSettingsV3(
+    const OFXR_NeuralSettingsV3* settings) noexcept;
 }
 
 #undef OFXR_LAYER_API
