@@ -1262,6 +1262,32 @@ bool request_changes(const Settings& base, const Settings& desired) noexcept {
     try { return request_changes(channel(), base, desired); } catch (...) { return false; }
 }
 
+int request_changes_at(const Settings& base, const Settings& desired,
+                       std::uint64_t expected_revision, std::uint64_t* revision) noexcept {
+    try {
+        auto& connection=channel();
+        const bool global=connection.global;
+        const auto advanced=global?std::optional<bool>{}:global_advanced_mode(2000);
+        if(!global && !advanced)return 0;
+        Lock lock(connection);
+        if (!lock.acquired || !connection.data) return 0;
+        auto& shared=connection.data->snapshot;
+        if (expected_revision!=0 && shared.revision!=expected_revision) return -2;
+        if (benchmark_active(shared.benchmark)) return -3;
+        auto current=shared.desired,prior=base,edited=desired;
+        if(!global)current.advanced_mode=prior.advanced_mode=edited.advanced_mode=*advanced;
+        auto merged = merge_changes(current, prior, edited);
+        xrfg::select_luke_reconstruction_generator(merged, shared.runtime);
+        if (merged != shared.desired) {
+            if (!save(*connection.data,merged)) return 0;
+            shared.desired = merged;
+            ++shared.revision;
+        }
+        if (revision) *revision=shared.revision;
+        return 1;
+    } catch (...) { return 0; }
+}
+
 bool realvr_resolution_enabled(const wchar_t* executable) noexcept {
     try {
         auto& connection = profile_channel(game_configuration_path(executable));

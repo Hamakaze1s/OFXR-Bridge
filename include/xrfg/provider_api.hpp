@@ -10,6 +10,7 @@
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V1 = 1;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V2 = 2;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V3 = 3;
+constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V4 = 4;
 struct OFXR_ControlSettingsV1 {
     std::uint32_t struct_size{sizeof(OFXR_ControlSettingsV1)};
     std::int32_t enabled{1};
@@ -88,6 +89,80 @@ struct OFXR_NeuralSnapshotV3 {
     std::int32_t model_missing{};
     std::int32_t post_tonemap_fallback{};
     std::int32_t connected{};
+};
+
+// V4: one settings block for frame generation and Neural Rendering. A request
+// changes only the fields named in mask and can require the revision it was
+// based on, so edits from the F10 menu or hotkeys are never overwritten with
+// stale values. Requests use the same sanitized, persisted path as the menu.
+enum OFXR_SettingsFieldV4 : std::uint64_t {
+    OFXR_FIELD_FG_ENABLED = 1ull << 0,          // master frame generation switch (F7)
+    OFXR_FIELD_FG_GENERATION = 1ull << 1,       // 0 OFXR, 1 FSR 3, 2 DLSS-G, 3 Hybrid, 4 RIFE
+    OFXR_FIELD_FG_MULTIPLIER = 1ull << 2,       // target output factor; the engine clamps it
+    OFXR_FIELD_FG_AUTO_MULTIPLIER = 1ull << 3,
+    OFXR_FIELD_FG_AUTO_MAX_MULTIPLIER = 1ull << 4,
+    OFXR_FIELD_NR_ENABLED = 1ull << 8,
+    OFXR_FIELD_NR_PRESET = 1ull << 9,
+    OFXR_FIELD_NR_STYLE = 1ull << 10,
+    OFXR_FIELD_NR_INTENSITY = 1ull << 11,
+    OFXR_FIELD_NR_LOCAL_STRUCTURE = 1ull << 12,
+    OFXR_FIELD_NR_LOCAL_TONE = 1ull << 13,
+    OFXR_FIELD_NR_GLOBAL_TONE = 1ull << 14,
+    OFXR_FIELD_NR_SKIN_STRUCTURE = 1ull << 15,
+    OFXR_FIELD_NR_INJECT_POINT = 1ull << 16,
+    OFXR_FIELD_NR_WORKING_SCALE = 1ull << 17,
+    OFXR_FIELD_NR_SECOND_PASS = 1ull << 18,
+    OFXR_FIELD_NR_FOVEATED = 1ull << 19,
+    OFXR_FIELD_NR_FOVEATED_REGION = 1ull << 20, // width, height and transition together
+    OFXR_FIELD_OVERLAY_ENABLED = 1ull << 32,    // OFXR FPS counter (F6)
+};
+
+struct OFXR_SettingsV4 {
+    std::uint32_t struct_size{sizeof(OFXR_SettingsV4)};
+    std::uint32_t reserved{};
+    std::uint64_t mask{};           // OFXR_SettingsFieldV4 bits to apply
+    std::uint64_t base_revision{};  // nonzero: refuse unless still current
+    std::int32_t fg_enabled{};
+    std::int32_t fg_generation{};
+    std::int32_t fg_multiplier{2};
+    std::int32_t fg_auto_multiplier{};
+    std::int32_t fg_auto_max_multiplier{4};
+    std::int32_t overlay_enabled{};
+    OFXR_NeuralSettingsV3 nr{};
+};
+
+// Request results. Anything other than APPLIED leaves the settings unchanged.
+enum OFXR_RequestResultV4 : std::int32_t {
+    OFXR_REQUEST_APPLIED = 1,           // stored (or already equal); see revision
+    OFXR_REQUEST_FAILED = 0,            // lock or save failed; retry later
+    OFXR_REQUEST_INVALID = -1,          // bad pointer, size or unknown mask bits
+    OFXR_REQUEST_STALE = -2,            // base_revision is no longer current
+    OFXR_REQUEST_BENCHMARK = -3,        // a benchmark is running; it owns the settings
+};
+
+struct OFXR_StatusV4 {
+    std::uint32_t struct_size{sizeof(OFXR_StatusV4)};
+    std::uint32_t api_version{OFXR_PROVIDER_API_VERSION_V4};
+    OFXR_SettingsV4 desired{};      // mask lists every field, base_revision = revision
+    std::uint64_t revision{};
+    std::uint64_t applied_revision{}; // last revision the runtime reported applying
+    std::int32_t connected{};       // runtime reported within the last five seconds
+    std::int32_t benchmark_active{};
+    std::int32_t afw_only{};        // frame generation switch is ignored in AFW-only sessions
+    std::int32_t independent_pacing{}; // restart-only; auto multiplier needs it
+    std::int32_t nr_running{};
+    std::int32_t nr_model_missing{};
+    std::int32_t nr_post_tonemap_fallback{};
+    std::uint32_t generation_state{}; // xrfg::autonomous::GenerationState
+    std::uint32_t frame_multiplier{}; // effective output factor reported by the layer
+    std::int32_t telemetry_valid{}; // rates below are fresh only while an interface asks for them
+    float game_fps{};
+    float output_fps{};
+    float generated_fps{};
+    float display_hz{};
+    float gpu_render_ms{};
+    float ofxr_time_ms{};
+    std::uint64_t telemetry_ms{};   // GetTickCount64 of the telemetry sample
 };
 
 struct OFXR_DlssMotionVectorPublicationV1 {
@@ -244,6 +319,10 @@ OFXR_LAYER_API int OFXR_GetNeuralSnapshotV3(
     OFXR_NeuralSnapshotV3* snapshot) noexcept;
 OFXR_LAYER_API int OFXR_RequestNeuralSettingsV3(
     const OFXR_NeuralSettingsV3* settings) noexcept;
+OFXR_LAYER_API std::uint32_t OFXR_GetProviderApiVersionV4() noexcept;
+OFXR_LAYER_API int OFXR_GetStatusV4(OFXR_StatusV4* status) noexcept;
+OFXR_LAYER_API int OFXR_RequestSettingsV4(
+    const OFXR_SettingsV4* settings, std::uint64_t* revision) noexcept;
 }
 
 #undef OFXR_LAYER_API

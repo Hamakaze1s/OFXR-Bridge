@@ -415,6 +415,11 @@ bool request(Settings desired) noexcept;
 // Publish only fields edited since base, preserving changes from another UI.
 // The shared-mapping mutex acquisition never blocks the end-frame thread.
 bool request_changes(const Settings& base, const Settings& desired) noexcept;
+// As request_changes, but refuses (-2) unless the revision still equals
+// expected_revision (0 skips the check) and refuses (-3) while a benchmark runs.
+// Returns 1 on success with the resulting revision in *revision, 0 on failure.
+int request_changes_at(const Settings& base, const Settings& desired,
+                       std::uint64_t expected_revision, std::uint64_t* revision) noexcept;
 Settings merge_changes(Settings current, const Settings& base, const Settings& desired) noexcept;
 void report_runtime(RuntimeStatus status) noexcept;
 void report_video_memory(VideoMemoryStatus value) noexcept;
