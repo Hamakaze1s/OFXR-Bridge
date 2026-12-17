@@ -415,6 +415,11 @@ bool request(Settings desired) noexcept;
 // Publish only fields edited since base, preserving changes from another UI.
 // The shared-mapping mutex acquisition never blocks the end-frame thread.
 bool request_changes(const Settings& base, const Settings& desired) noexcept;
+// Applies edit to the shared current settings under the settings lock (no stale per-thread snapshot as the base),
+// then saves like request_changes_at. Same results: 1 applied (or nothing to change), 0 failed, -2 revision moved,
+// -3 benchmark running.
+int request_edit_at(void (*edit)(Settings&, const void*), const void* context, std::uint64_t expected_revision,
+                    std::uint64_t* revision = nullptr) noexcept;
 // As request_changes, but refuses (-2) unless the revision still equals
 // expected_revision (0 skips the check) and refuses (-3) while a benchmark runs.
 // Returns 1 on success with the resulting revision in *revision, 0 on failure.

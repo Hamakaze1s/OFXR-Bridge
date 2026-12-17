@@ -538,10 +538,13 @@ extern "C" __declspec(dllexport) int OFXR_RequestSettingsV4(
             (input->mask & ~kSettingsFieldsV4) != 0) {
             return OFXR_REQUEST_INVALID;
         }
-        const auto base = xrfg::autonomous::snapshot().desired;
-        auto edited = base;
-        apply_v4(edited, *input);
-        return xrfg::autonomous::request_changes_at(base, edited, input->base_revision, revision);
+        // Edit the shared current settings under the lock: a per-thread snapshot can be stale while another peer
+        // holds the lock, and a field set back to that stale value would be dropped as "no change".
+        return xrfg::autonomous::request_edit_at(
+            [](xrfg::autonomous::Settings& e, const void* context) {
+                apply_v4(e, *static_cast<const OFXR_SettingsV4*>(context));
+            },
+            input, input->base_revision, revision);
     } catch (...) {
         return OFXR_REQUEST_FAILED;
     }

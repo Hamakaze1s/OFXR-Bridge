@@ -195,10 +195,8 @@ inline void dlssg_guide_watchdog(GenerationState generation) noexcept {
         const auto revision=incoming.revision;
         std::thread([revision] {
             try {
-                const auto base=snapshot().desired;
-                auto edited=base;
-                select_generation(edited,3,edited.backend);
-                const int result=request_changes_at(base,edited,revision,nullptr);
+                const int result=request_edit_at([](Settings& e,const void*){select_generation(e,3,e.backend);},
+                    nullptr,revision,nullptr);
                 if(result==1)dlssg_guide_watchdog_trips.fetch_add(1,std::memory_order_relaxed);
                 char line[160];
                 std::snprintf(line,sizeof line,"OFXR DLSS FG guide watchdog: no usable guides for 2 s, Hybrid requested (result %d)\n",result);
