@@ -439,6 +439,8 @@ struct DlssMotionVectorStatistics {
 std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
     const DlssMotionVectorPublication& publication) noexcept;
 void configure_dlss_motion_vector_tracking(bool enabled) noexcept;
+// Whether a consumer currently admits publications (scalar, lock-free).
+[[nodiscard]] bool dlss_motion_vector_tracking_enabled() noexcept;
 // Scalar observation only: never grants GPU guide admission, retains a
 // snapshot, or synchronizes a producer. Used to verify native eye histories.
 struct DlssMotionVectorIdentity {

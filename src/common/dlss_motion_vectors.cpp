@@ -1069,6 +1069,10 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
     }
 }
 
+bool dlss_motion_vector_tracking_enabled() noexcept {
+    return g_tracking_enabled.load(std::memory_order_acquire);
+}
+
 void configure_dlss_motion_vector_tracking(bool enabled) noexcept {
     const bool previous = g_tracking_enabled.exchange(enabled, std::memory_order_acq_rel);
     if (enabled == previous) return;

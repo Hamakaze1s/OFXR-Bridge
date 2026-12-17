@@ -1,5 +1,6 @@
 #pragma once
 
+#include <d3d11.h>
 #include <d3d12.h>
 
 #include <cstdint>
@@ -11,6 +12,7 @@ constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V1 = 1;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V2 = 2;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V3 = 3;
 constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V4 = 4;
+constexpr std::uint32_t OFXR_PROVIDER_API_VERSION_V5 = 5;
 struct OFXR_ControlSettingsV1 {
     std::uint32_t struct_size{sizeof(OFXR_ControlSettingsV1)};
     std::int32_t enabled{1};
@@ -279,6 +281,72 @@ struct OFXR_DlssGuideStatisticsV2 {
     std::uint32_t fsr_status{};
 };
 
+// V5: guides from a D3D11 application that has no NGX evaluation to observe
+// (a Unity title rendering its own vectors and depth). Call on the thread
+// that owns the device's immediate context, after the frame's vectors and
+// depth are rendered and before the eye images are released (OpenVR Submit
+// or xrReleaseSwapchainImage). The layer copies both textures on that
+// context into resources of its own, so the caller may reuse them as soon as
+// the call returns; nothing the caller passes is retained.
+//
+// output_width x output_height is the released swapchain image the guides
+// describe (a side-by-side image covering both eyes, or one eye's image).
+// The usual DLSS conventions apply: vectors point from the current pixel to
+// its previous position, in output pixels after scale; depth is the raw
+// device depth. One stream per producer; serials chain per stream, so publish
+// every frame and set reset after any discontinuity (scene load, teleport).
+struct OFXR_D3D11GuidePublicationV5 {
+    std::uint32_t struct_size{sizeof(OFXR_D3D11GuidePublicationV5)};
+    std::uint32_t api_version{OFXR_PROVIDER_API_VERSION_V5};
+    std::uint64_t stream{};
+    ID3D11Texture2D* motion_vectors{};  // single sample, one slice, one mip
+    ID3D11Texture2D* depth{};           // optional; DLSS FG requires it
+    std::uint32_t output_width{};
+    std::uint32_t output_height{};
+    std::uint32_t motion_x{};
+    std::uint32_t motion_y{};
+    std::uint32_t motion_width{};
+    std::uint32_t motion_height{};
+    std::uint32_t depth_x{};
+    std::uint32_t depth_y{};
+    std::uint32_t depth_width{};
+    std::uint32_t depth_height{};
+    float scale_x{1.0F};
+    float scale_y{1.0F};
+    float jitter_x{};
+    float jitter_y{};
+    float frame_time_delta_ms{16.6667F};
+    float camera_near{0.1F};
+    float camera_far{1000.0F};
+    std::int32_t depth_inverted{};
+    std::int32_t depth_infinite{};
+    std::int32_t jittered{};
+    std::int32_t reset{};
+};
+
+enum OFXR_GuideResultV5 : std::int32_t {
+    OFXR_GUIDES_PUBLISHED = 1,
+    OFXR_GUIDES_FAILED = 0,       // copy, submission or registry refusal; see the flight log
+    OFXR_GUIDES_INVALID = -1,     // bad pointer, size, version or rectangle
+    OFXR_GUIDES_NOT_READY = -2,   // no OpenXR session owns this D3D11 device yet
+    OFXR_GUIDES_DISABLED = -3,    // no consumer wants guides now; nothing was copied
+};
+
+struct OFXR_D3D11GuideStatusV5 {
+    std::uint32_t struct_size{sizeof(OFXR_D3D11GuideStatusV5)};
+    std::uint32_t api_version{OFXR_PROVIDER_API_VERSION_V5};
+    std::uint64_t calls{};
+    std::uint64_t published{};
+    std::uint64_t not_ready{};
+    std::uint64_t disabled{};
+    std::uint64_t invalid{};
+    std::uint64_t failed{};
+    std::uint64_t transports{};       // transports created (owner changes recreate)
+    std::int32_t last_result{};
+    std::uint32_t last_hresult{};
+    std::uint64_t last_publication{};
+};
+
 #if defined(OFXR_PROVIDER_API_EXPORTS)
 #define OFXR_LAYER_API __declspec(dllexport)
 #else
@@ -323,6 +391,11 @@ OFXR_LAYER_API std::uint32_t OFXR_GetProviderApiVersionV4() noexcept;
 OFXR_LAYER_API int OFXR_GetStatusV4(OFXR_StatusV4* status) noexcept;
 OFXR_LAYER_API int OFXR_RequestSettingsV4(
     const OFXR_SettingsV4* settings, std::uint64_t* revision) noexcept;
+OFXR_LAYER_API std::uint32_t OFXR_GetProviderApiVersionV5() noexcept;
+OFXR_LAYER_API int OFXR_PublishD3D11GuidesV5(
+    const OFXR_D3D11GuidePublicationV5* publication, std::uint64_t* published) noexcept;
+OFXR_LAYER_API void OFXR_RetireD3D11GuideStreamV5(std::uint64_t stream) noexcept;
+OFXR_LAYER_API int OFXR_GetD3D11GuideStatusV5(OFXR_D3D11GuideStatusV5* status) noexcept;
 }
 
 #undef OFXR_LAYER_API
