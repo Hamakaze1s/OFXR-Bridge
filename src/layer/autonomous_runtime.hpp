@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <windows.h>
 #include <atomic>
+#include <thread>
 #include "xrfg/native_ingress.hpp"
 #include "xrfg/upscaler_observation.hpp"
 #include "xrfg/fsr_frame_generation.hpp"
@@ -168,11 +169,53 @@ inline void apply_runtime_settings() {
     applied=incoming.revision;
     applied_runtime_revision.store(applied,std::memory_order_release);
 }
+// DLSS FG guide watchdog (RenderX fork). DLSS-G generates nothing without usable motion vectors and depth, and a
+// session left on it without guides showed no image at all (missing or stale guides, e.g. the guide provider not
+// loaded, stopped or crashed while the profile still selects DLSS FG). When the applied settings select DLSS-G and
+// the session stays in a guide fallback state for 2 s, switch the profile to Hybrid, which falls back to optical
+// flow. The request saves the profile, so it runs on its own thread, one at a time; a provider that brings guides
+// back can select DLSS FG again. Called with every runtime status publication.
+inline std::atomic_uint64_t dlssg_guide_watchdog_trips{};
+inline void dlssg_guide_watchdog(GenerationState generation) noexcept {
+    static std::atomic_uint64_t since_ms{};
+    static std::atomic_bool requesting{};
+    try {
+        const auto incoming=snapshot();
+        const auto& s=incoming.desired;
+        const bool applies=s.enabled && s.frame_generation==2 &&
+            applied_runtime_revision.load(std::memory_order_acquire)==incoming.revision &&
+            is_guide_fallback_state(generation);
+        const auto now=GetTickCount64();
+        if(!applies){since_ms.store(0,std::memory_order_relaxed);return;}
+        auto started=since_ms.load(std::memory_order_relaxed);
+        if(!started){since_ms.store(now,std::memory_order_relaxed);return;}
+        if(now-started<2000)return;
+        since_ms.store(0,std::memory_order_relaxed);
+        if(requesting.exchange(true))return;
+        const auto revision=incoming.revision;
+        std::thread([revision] {
+            try {
+                const auto base=snapshot().desired;
+                auto edited=base;
+                select_generation(edited,3,edited.backend);
+                const int result=request_changes_at(base,edited,revision,nullptr);
+                if(result==1)dlssg_guide_watchdog_trips.fetch_add(1,std::memory_order_relaxed);
+                char line[160];
+                std::snprintf(line,sizeof line,"OFXR DLSS FG guide watchdog: no usable guides for 2 s, Hybrid requested (result %d)\n",result);
+                OutputDebugStringA(line);
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,9440,
+                    static_cast<std::uint64_t>(result<0?-result:result),revision,0);
+            } catch (...) {}
+            requesting.store(false);
+        }).detach();
+    } catch (...) {}
+}
 inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
     bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0,int luke_render_mode=kLukeRenderModeUnknown) {
+    dlssg_guide_watchdog(generation);
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
