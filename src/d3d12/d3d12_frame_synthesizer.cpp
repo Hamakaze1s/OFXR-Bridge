@@ -1542,6 +1542,10 @@ struct D3D12FrameSynthesizer::Impl {
     bool fidelityfx_packed_readable{};
     bool flat_panel{};
     bool nvidia_gpu_timing_enabled{};
+    // Span timestamps (begin of the pair's work to end of its synthesis) also run without flight-log
+    // instrumentation on non-NVIDIA backends, for the in-headset meter. Only the span marks and their
+    // resolve are added; NVIDIA-only markers and fence layout still follow nvidia_gpu_timing_enabled.
+    bool span_timing_enabled{};
     bool allow_luke_guide_device_alias{};
     ~Impl() {
         stop_rife_work(); // queued CPU work must drain before the GPU tail proof
@@ -2662,7 +2666,7 @@ struct D3D12FrameSynthesizer::Impl {
 
     [[nodiscard]] HRESULT create_nvidia_timing_resources(
         UINT node_mask) noexcept {
-        if (!nvidia_gpu_timing_enabled) {
+        if (!span_timing_enabled) {
             return S_OK;
         }
         HRESULT result = queue->GetTimestampFrequency(
@@ -3330,6 +3334,8 @@ struct D3D12FrameSynthesizer::Impl {
         flow_resources_deferred = defer_flow_resources && input_generation_mode == D3D12FrameGenerationMode::ofxr;
         requested_gpu_timing = enable_nvidia_gpu_timing;
         nvidia_gpu_timing_enabled = enable_nvidia_gpu_timing && !flow_resources_deferred;
+        span_timing_enabled = nvidia_gpu_timing_enabled ||
+            (backend != D3D12OpticalFlowBackend::nvidia && !flow_resources_deferred);
         const UINT node_mask = queue->GetDesc().NodeMask;
 
         result = create_root_signature_and_pipelines(node_mask);
@@ -3369,6 +3375,7 @@ struct D3D12FrameSynthesizer::Impl {
         result = create_nvidia_timing_resources(node_mask);
         if (FAILED(result)) {
             nvidia_gpu_timing_enabled = false;
+            span_timing_enabled = false;
             nvidia_timestamp_frequency = 0;
             nvidia_timestamp_readback.Reset();
             nvidia_timestamp_heap.Reset();
@@ -3445,7 +3452,7 @@ struct D3D12FrameSynthesizer::Impl {
 
     [[nodiscard]] HRESULT harvest_nvidia_gpu_timing(
         WorkSlot& slot) noexcept {
-        if (!nvidia_gpu_timing_enabled || !slot.timing_pending) {
+        if (!span_timing_enabled || !slot.timing_pending) {
             return S_FALSE;
         }
         const HRESULT status = fence_status(fence.Get(), slot.fence_value);
@@ -3529,7 +3536,7 @@ struct D3D12FrameSynthesizer::Impl {
             return E_POINTER;
         }
         *output_timing = {};
-        if (!nvidia_gpu_timing_enabled) {
+        if (!span_timing_enabled) {
             return S_FALSE;
         }
         for (std::uint32_t offset = 0; offset < work_slots.size(); ++offset) {
@@ -6836,7 +6843,7 @@ struct D3D12FrameSynthesizer::Impl {
             return result;
         }
         result = slot.command_list->Reset(slot.allocator.Get(), nullptr);
-        if (SUCCEEDED(result) && nvidia_gpu_timing_enabled &&
+        if (SUCCEEDED(result) && span_timing_enabled &&
             nvidia_timestamp_heap && !rife) {
             // First mark on the list both backends record into, so the span
             // starts where the GPU starts this pair's work.
@@ -7584,7 +7591,7 @@ struct D3D12FrameSynthesizer::Impl {
         draw_commands->ResourceBarrier(
             before_current_copy_count,
             before_current_copy.data());
-        if (nvidia_gpu_timing_enabled && nvidia_timestamp_heap) {
+        if (span_timing_enabled && nvidia_timestamp_heap) {
             // Last mark of the pair's synthesis, before the current copy
             // that is submitted separately. The span therefore covers
             // exactly the work the synthetic frame is waiting on.
@@ -8253,7 +8260,7 @@ struct D3D12FrameSynthesizer::Impl {
         draw_commands->ResourceBarrier(
             static_cast<UINT>(before_current_copy.size()),
             before_current_copy.data());
-        if (nvidia_gpu_timing_enabled && nvidia_timestamp_heap) {
+        if (span_timing_enabled && nvidia_timestamp_heap) {
             // Last mark of the pair's synthesis, before the current copy
             // that is submitted separately. The span therefore covers
             // exactly the work the synthetic frame is waiting on.
@@ -8752,7 +8759,7 @@ struct D3D12FrameSynthesizer::Impl {
         slot.fence_value = value;
         // Both backends now write timestamps, so both must mark the slot as
         // having a resolve waiting to be read back.
-        slot.timing_pending = nvidia_gpu_timing_enabled && (!rife || rife_generated);
+        slot.timing_pending = span_timing_enabled && (!rife || rife_generated);
         last_submitted_fence_value = value;
         *output_fence_value = value;
         return S_OK;

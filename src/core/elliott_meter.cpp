@@ -1,5 +1,6 @@
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/elliott_meter.hpp"
+#include "xrfg/gpu_stage_timing.hpp"
 #include "xrfg/nr_hosted_models.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/benchmark_suite.hpp"
@@ -362,6 +363,37 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     // A model the user has not installed is told apart below: the frames are
     // fine, so the numbers keep their colour.
     const bool nr_model_missing=state.desired.nr_enabled && r.nr_model_missing;
+    // Neural Rendering at a glance: requested state, preset and whether the runtime evaluates it.
+    std::string neural="Off";
+    if(state.desired.nr_enabled){
+        static constexpr const char* presets[]{"Default","A","B","C"};
+        const int p=state.desired.nr_preset;
+        neural=std::string("On  preset ")+(p>=0&&p<4?presets[p]:"?")+(state.desired.foveated_nr?"  foveated":"")+
+            (!fresh?"":r.nr_running?"  running":nr_model_missing?"  model missing":"  waiting");
+    }
+    // GPU time of OFXR's own stages, measured with timestamps in this process (gpu_stage_timing.hpp).
+    std::string gpu_stages;
+    {
+        namespace t = gpu_stage_timing;
+        char gb[96]{};
+        const bool nr_ok=state.desired.nr_enabled && t::fresh(t::nr_tick.load(std::memory_order_acquire),now_ms);
+        const bool fg_ok=t::fresh(t::fg_tick.load(std::memory_order_acquire),now_ms);
+        char nr_text[24]="N/A", fg_text[24]="N/A";
+        if(nr_ok)std::snprintf(nr_text,sizeof(nr_text),"%.1f ms",t::nr_ms.load(std::memory_order_relaxed));
+        if(fg_ok)std::snprintf(fg_text,sizeof(fg_text),"%.1f ms",t::fg_ms.load(std::memory_order_relaxed));
+        std::snprintf(gb,sizeof(gb),"NR %s   Frame generation %s",nr_text,fg_text);
+        gpu_stages=gb;
+    }
+    // Wall-clock latency after the game hands over a frame, already measured for the benchmark log:
+    // until the first generated frame is ready, then until the real frame reaches the runtime.
+    // Not GPU cost; transport and display after the runtime are not included.
+    std::string stages="N/A";
+    if(current && m.stages_valid){
+        char sb[112]{};
+        if(m.game_time_valid)std::snprintf(sb,sizeof(sb),"render %.1f ms  to generated %.1f ms  to real +%.1f ms",m.game_time_ms,m.generation_time_ms,m.delivery_time_ms);
+        else std::snprintf(sb,sizeof(sb),"to generated %.1f ms  to real +%.1f ms",m.generation_time_ms,m.delivery_time_ms);
+        stages=sb;
+    }
     const bool aer_requested=state.desired.ofr_enabled && state.desired.enabled;
     const bool optional_ready=(!state.desired.nr_enabled || (fresh && r.nr_running) || nr_model_missing) &&
         (aer_requested || !autonomous::reconstruction_source(r) || state.desired.afw_mode==0 || (fresh && r.afw_running));
@@ -460,7 +492,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const int foveated_band_h = show_foveated_gain ? 40 : 0;
     const int rows_top=214+(benchmark.empty()?0:28)+luke_band_h+foveated_band_h, line_height=22;
     const int count=std::min<int>(int(vector_rows.size()+status_rows.size()+1+aer_rows.size()+
-        !aer_source.empty()+!identity_source.empty()+!resolution.empty()+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
+        !aer_source.empty()+!identity_source.empty()+!resolution.empty()+3+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
         (h-rows_top-8)/line_height);
     const int used=rows_top+count*line_height+8;
     if(used_height)*used_height=unsigned(used);
@@ -550,6 +582,21 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     }
     if(hybrid_fallback && drawn<count){c.text(margin,y,"Warning: DLSS vectors missing (optical flow fallback)",body,PanelTone::warn);++drawn;y+=line_height;}
     if(drawn<count){c.text(margin,y,reconstruction,body,luke_legacy_aer_warning?PanelTone::warn:PanelTone::good);++drawn;y+=line_height;}
+    if(drawn<count){
+        c.text(margin,y,"Neural:",body,PanelTone::dim);
+        c.text(184,y,neural,body,!state.desired.nr_enabled?PanelTone::dim:r.nr_running?PanelTone::good:PanelTone::warn);
+        ++drawn;y+=line_height;
+    }
+    if(drawn<count){
+        c.text(margin,y,"GPU time:",body,PanelTone::dim);
+        c.text(184,y,gpu_stages,body,PanelTone::normal);
+        ++drawn;y+=line_height;
+    }
+    if(drawn<count){
+        c.text(margin,y,"Latency:",body,PanelTone::dim);
+        c.text(184,y,stages,body,current && m.stages_valid?PanelTone::normal:PanelTone::dim);
+        ++drawn;y+=line_height;
+    }
     for(const auto& text:aer_rows)if(drawn<count) {
         c.text(margin,y,text,body,aer_requested?(aer_active && !luke_legacy_aer_warning?PanelTone::good:PanelTone::warn):PanelTone::dim);++drawn;y+=line_height;
     }

@@ -1,3 +1,4 @@
+#include "xrfg/gpu_stage_timing.hpp"
 #include "xrfg/composition_panels.hpp"
 #include "xrfg/auto_multiplier.hpp"
 #include "xrfg/hud_geometry_trace.hpp"
@@ -3033,15 +3034,30 @@ template<class Fence>
 
 void log_completed_nvidia_gpu_timings(
     const std::shared_ptr<xrfg::D3D12FrameSynthesizer>& synthesizer) noexcept {
-    if (!synthesizer || !xrfg::bridge_flight_logger().gpu_instrumentation_enabled()) {
+    if (!synthesizer) {
         return;
     }
+    const bool log = xrfg::bridge_flight_logger().gpu_instrumentation_enabled();
     for (;;) {
         xrfg::D3D12NvidiaGpuTiming timing{};
         const HRESULT result =
             synthesizer->consume_nvidia_gpu_timing(&timing);
         if (result == S_FALSE) {
             return;
+        }
+        if (SUCCEEDED(result) && timing.total_microseconds > 0 && timing.total_microseconds < 100000) {
+            // Meter: smoothed GPU span of one synthesized pair (the generated frame's work).
+            namespace t = xrfg::gpu_stage_timing;
+            const auto now = GetTickCount64();
+            const float ms = float(timing.total_microseconds) * 1e-3F;
+            const float prior = t::fg_ms.load(std::memory_order_relaxed);
+            t::fg_ms.store(t::fresh(t::fg_tick.load(std::memory_order_acquire), now) ? prior * .9F + ms * .1F : ms,
+                           std::memory_order_relaxed);
+            t::fg_tick.store(now, std::memory_order_release);
+        }
+        if (!log) {
+            if (FAILED(result)) return;
+            continue;
         }
         if (FAILED(result)) {
             xrfg::bridge_flight_logger().event(

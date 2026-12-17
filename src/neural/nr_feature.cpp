@@ -24,6 +24,8 @@
 #include "DlssNr_Capture.h"
 #include "xrfg/foveated_bridge.hpp"
 #include "xrfg/two_frame_capture.hpp"
+#include "xrfg/gpu_stage_timing.hpp"
+#include <unordered_map>
 
 
 
@@ -193,6 +195,25 @@ struct NrModelFeature
     unsigned long long pendingSinceFrame = 0;
 };
 
+std::mutex g_nrGpuTimeMutex;
+std::unordered_map<std::uint32_t, std::pair<double, std::uint64_t>> g_nrGpuTimes; // view -> smoothed ms, tick
+
+void ReportNrGpuTime(std::uint32_t view, double ms) {
+    if (!(ms > 0.0 && ms < 100.0)) return;
+    double total = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_nrGpuTimeMutex);
+        const std::uint64_t now = GetTickCount64();
+        auto& sample = g_nrGpuTimes[view];
+        sample.first = (sample.second && now - sample.second < 1000) ? sample.first * 0.9 + ms * 0.1 : ms;
+        sample.second = now;
+        for (const auto& [handle, other] : g_nrGpuTimes)
+            if (now - other.second < 1000) total += other.first;
+    }
+    xrfg::gpu_stage_timing::nr_ms.store(float(total), std::memory_order_relaxed);
+    xrfg::gpu_stage_timing::nr_tick.store(GetTickCount64(), std::memory_order_release);
+}
+
 struct NrPerHandle : NrModelFeature
 {
     Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -277,8 +298,13 @@ struct NrPerHandle : NrModelFeature
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         std::uint64_t fenceValue = 0;
+        bool timed = false; // a timestamp pair for an applied evaluation was resolved into the readback
     };
     std::array<PostTonemapSlot, kPostTonemapSlots> postSlots{};
+    // GPU timestamps around each applied post-tonemap evaluation, two per slot, read once the slot's fence passed.
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> postTimeHeap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> postTimeReadback;
+    std::uint64_t postTimeFrequency = 0;
     std::size_t postSlotCursor = 0;
     Microsoft::WRL::ComPtr<ID3D12Fence> postFence;
     HANDLE postFenceEvent = nullptr;
@@ -3924,6 +3950,20 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         }
     }
     const std::int64_t tAfterFence = qpcNow();
+    // The slot's previous work has retired: its timestamps, if any, are final.
+    if (postSlot.timed && nr.postTimeReadback && nr.postTimeFrequency) {
+        const std::size_t slotIndex = nr.postSlotCursor;
+        const D3D12_RANGE read{slotIndex * 16, slotIndex * 16 + 16};
+        void* mapped = nullptr;
+        if (SUCCEEDED(nr.postTimeReadback->Map(0, &read, &mapped))) {
+            const auto* stamps = reinterpret_cast<const std::uint64_t*>(static_cast<const std::uint8_t*>(mapped) + read.Begin);
+            if (stamps[1] > stamps[0])
+                ReportNrGpuTime(sourceHandleId, double(stamps[1] - stamps[0]) * 1000.0 / double(nr.postTimeFrequency));
+            const D3D12_RANGE none{0, 0};
+            nr.postTimeReadback->Unmap(0, &none);
+        }
+        postSlot.timed = false;
+    }
 
     if (AnyPassNeedsNgx(cfg) && !EnsureForwarder()) {
         g_runtime.failed = true;
@@ -4058,6 +4098,26 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     }
     if (!nr.postFence && FAILED(req.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nr.postFence))))
         return false;
+    if (!nr.postTimeHeap) { // optional: evaluation works without timing
+        D3D12_QUERY_HEAP_DESC heap{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, UINT(2 * NrPerHandle::kPostTonemapSlots), 0};
+        D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 16 * NrPerHandle::kPostTonemapSlots;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        UINT64 frequency = 0;
+        if (SUCCEEDED(req.queue->GetTimestampFrequency(&frequency)) && frequency &&
+            SUCCEEDED(req.device->CreateQueryHeap(&heap, IID_PPV_ARGS(&nr.postTimeHeap))) &&
+            SUCCEEDED(req.device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&nr.postTimeReadback)))) {
+            nr.postTimeFrequency = frequency;
+        } else {
+            nr.postTimeHeap.Reset();
+            nr.postTimeReadback.Reset();
+        }
+    }
     if (!nr.postFenceEvent) {
         nr.postFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!nr.postFenceEvent) return false;
@@ -4188,6 +4248,8 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     ++g_frames;
     TickNrRetired();
     const std::int64_t tAfterPrep = qpcNow();
+    const UINT timeSlot = UINT(nr.postSlotCursor);
+    if (nr.postTimeHeap) cmdList->EndQuery(nr.postTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * timeSlot);
 
     // 1. Copy the active eye region from the finished OpenXR swapchain into nr.colorRegion,
     // or sample req.target directly on full-frame SDR to avoid a full-frame copy-in.
@@ -4500,6 +4562,12 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     }
 
     const std::int64_t tBeforeSubmit = qpcNow();
+    if (applied && nr.postTimeHeap) {
+        cmdList->EndQuery(nr.postTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * timeSlot + 1);
+        cmdList->ResolveQueryData(nr.postTimeHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * timeSlot, 2,
+                                  nr.postTimeReadback.Get(), 16ull * timeSlot);
+        postSlot.timed = true;
+    }
     const bool submitted = submitPostList(applied);
     const std::int64_t tAfterSubmit = qpcNow();
     if (applied && submitted) {
@@ -4594,7 +4662,18 @@ const char* FailureReason() {
 // V23072 deliberately records no timestamp queries for Neural Rendering. The
 // old three-slot query ring had no retirement fence and became invalid once
 // OFXR kept more than three game command lists in flight.
-std::optional<double> LastGpuTime() { return std::nullopt; }
+// Sum over the views (one evaluation per eye) of each view's smoothed GPU time; views silent for a second drop out.
+std::optional<double> LastGpuTime() {
+    std::lock_guard<std::mutex> lock(g_nrGpuTimeMutex);
+    const std::uint64_t now = GetTickCount64();
+    double total = 0.0;
+    bool any = false;
+    for (const auto& [handle, sample] : g_nrGpuTimes) {
+        if (now - sample.second < 1000) { total += sample.first; any = true; }
+    }
+    if (!any) return std::nullopt;
+    return total;
+}
 
 void RequestCapture(unsigned int frames)
 {
