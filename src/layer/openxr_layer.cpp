@@ -4180,11 +4180,31 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
         req.queue = state->session->d3d12_queue.Get();
         req.target = nr_target;
         req.target_state = nr_target_state;
+        // A double-wide image per eye, of which this eye's view is one half:
+        // run on that half only. A guide matched by size already covers just
+        // this eye; paired with the whole image it was stretched over both
+        // halves, so depth and motion never lined up and the output changed
+        // every frame. A guide for the whole image is cut to the same half.
+        const int half_view = state->projection_half_view.load(std::memory_order_relaxed);
+        const bool half_target = (half_view == 0 || half_view == 1) &&
+            (swapW % 2U) == 0U && swapW >= 1024U;
+        if (half_target) {
+            req.target_x = static_cast<unsigned int>(half_view) * (swapW / 2U);
+            req.target_y = 0U;
+            req.target_width = swapW / 2U;
+            req.target_height = swapH;
+        }
         Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
         if (guide && guide->depth && guide->motion_vectors) {
-            fill_dlss_guide(req, *guide, -1);
+            const bool whole_guide = half_target && guide->output_width == swapW &&
+                (guide->depth_width % 2U) == 0U && (guide->motion_width % 2U) == 0U;
+            fill_dlss_guide(req, *guide, whole_guide ? half_view : -1);
         } else {
             xr_depth_keepalive = resolve_xr_depth_for_nr(*state->session, state->handle, req);
+            if (half_target && xr_depth_keepalive && req.depth && req.depth_width == swapW) {
+                req.depth_x += static_cast<unsigned int>(half_view) * (swapW / 2U);
+                req.depth_width = swapW / 2U;
+            }
         }
         req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
         return xrfg::neural_rendering::post_tonemap(req);
@@ -14115,7 +14135,9 @@ enqueue_presenter_submission(
 }
 
 // Lightweight FG-off eye tagging so per-eye swapchain releases keep feeding
-// StreamEyeRegistry for Foveated DLSS even when generation bypasses projection mapping.
+// StreamEyeRegistry for Foveated DLSS, and Post-Tonemap NR keeps knowing which
+// half of a double-wide image is shown, even when generation bypasses
+// projection mapping.
 void note_projection_eyes_direct(const XrFrameEndInfo* end_info) noexcept {
     if (!end_info || !end_info->layers) return;
     for (std::uint32_t i = 0; i < end_info->layerCount; ++i) {
@@ -14130,6 +14152,14 @@ void note_projection_eyes_direct(const XrFrameEndInfo* end_info) noexcept {
             if (const auto sc = find_swapchain(proj->views[eye].subImage.swapchain)) {
                 if (sc->create_info.arraySize == 1) {
                     sc->projection_eye.store(eye, std::memory_order_relaxed);
+                    const XrRect2Di& rect = proj->views[eye].subImage.imageRect;
+                    const auto width = static_cast<std::int64_t>(sc->create_info.width);
+                    const bool half = rect.extent.width > 0 && rect.offset.y == 0 &&
+                        2 * static_cast<std::int64_t>(rect.extent.width) == width &&
+                        rect.extent.height == static_cast<std::int32_t>(sc->create_info.height) &&
+                        (rect.offset.x == 0 || rect.offset.x == rect.extent.width);
+                    sc->projection_half_view.store(half ? (rect.offset.x == 0 ? 0 : 1) : -1,
+                        std::memory_order_relaxed);
                 }
             }
         }
@@ -22751,7 +22781,8 @@ XrResult layer_end_frame_impl(
     if (manually_disarmed || state->generation_budget_exhausted.load(std::memory_order_acquire) ||
         ((generation_cooling_down || !state->menu_enabled) &&
           !afw_selected)) {
-        if (!state->luke_afw_enabled && xrfg::foveated::is_enabled()) {
+        if (!state->luke_afw_enabled && (xrfg::foveated::is_enabled() ||
+                xrfg::neural_rendering::post_tonemap_active())) {
             note_projection_eyes_direct(end_info);
         }
         return bypass_generation(manually_disarmed
