@@ -53,7 +53,9 @@ struct UniqueHandle {
     }
 }
 
-constexpr std::size_t kCopyListCount = 4;
+// Post-Tonemap NR with generation off copies twice per release: the original,
+// then the processed image. Eight lists keep the ring four frames deep.
+constexpr std::size_t kCopyListCount = 8;
 
 } // namespace
 
@@ -69,8 +71,15 @@ struct D3D11BridgeSwapchain::Impl {
     ComPtr<ID3D11DeviceContext4> d3d11_context4;
     ComPtr<ID3D12Device> d3d12_device;
     ComPtr<ID3D12CommandQueue> d3d12_queue;
-    ComPtr<ID3D12Fence> d3d12_fence;
-    ComPtr<ID3D11Fence> d3d11_fence;
+    // One fence per signalling queue. With a single one, the application's
+    // D3D11 signal for its next frame completed every lower value, including
+    // copies still queued behind Post-Tonemap NR: their allocators were reset
+    // in flight and the runtime image kept the unprocessed (or another
+    // frame's) picture in one eye.
+    ComPtr<ID3D12Fence> d3d12_fence;      // signalled by d3d12_queue
+    ComPtr<ID3D11Fence> d3d11_fence;      // the same fence, for before_write
+    ComPtr<ID3D12Fence> rendered_fence12; // signalled by the D3D11 context
+    ComPtr<ID3D11Fence> rendered_fence11;
     HANDLE fence_event{};
     std::uint64_t next_fence_value{1};
     std::uint64_t last_signalled{};
@@ -366,25 +375,30 @@ struct D3D11BridgeSwapchain::Impl {
         }
         last_read.assign(runtime_images.size(), 0);
 
-        result = d3d12_device->CreateFence(
-            0, D3D12_FENCE_FLAG_SHARED,
-            IID_PPV_ARGS(d3d12_fence.GetAddressOf()));
-        if (FAILED(result)) {
-            *failure_stage = 20;
-            return result;
-        }
-        UniqueHandle fence_handle;
-        result = d3d12_device->CreateSharedHandle(
-            d3d12_fence.Get(), nullptr, GENERIC_ALL, nullptr,
-            &fence_handle.value);
-        if (FAILED(result)) {
-            *failure_stage = 21;
-            return result;
-        }
-        result = device5->OpenSharedFence(
-            fence_handle.value, IID_PPV_ARGS(d3d11_fence.GetAddressOf()));
-        if (FAILED(result)) {
-            *failure_stage = 22;
+        const auto create_fence = [&](ComPtr<ID3D12Fence>& fence12, ComPtr<ID3D11Fence>& fence11) {
+            result = d3d12_device->CreateFence(
+                0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(fence12.GetAddressOf()));
+            if (FAILED(result)) {
+                *failure_stage = 20;
+                return false;
+            }
+            UniqueHandle handle;
+            result = d3d12_device->CreateSharedHandle(
+                fence12.Get(), nullptr, GENERIC_ALL, nullptr, &handle.value);
+            if (FAILED(result)) {
+                *failure_stage = 21;
+                return false;
+            }
+            result = device5->OpenSharedFence(
+                handle.value, IID_PPV_ARGS(fence11.GetAddressOf()));
+            if (FAILED(result)) {
+                *failure_stage = 22;
+                return false;
+            }
+            return true;
+        };
+        if (!create_fence(d3d12_fence, d3d11_fence) ||
+            !create_fence(rendered_fence12, rendered_fence11)) {
             return result;
         }
         fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -490,13 +504,13 @@ struct D3D11BridgeSwapchain::Impl {
         // The application's rendering into the shared texture, complete on
         // its context, before the layer's queue reads it.
         const std::uint64_t rendered = allocate();
-        HRESULT result = d3d11_context4->Signal(d3d11_fence.Get(), rendered);
+        HRESULT result = d3d11_context4->Signal(rendered_fence11.Get(), rendered);
         if (FAILED(result)) {
             enabled = false;
             return result;
         }
         d3d11_context4->Flush();
-        result = d3d12_queue->Wait(d3d12_fence.Get(), rendered);
+        result = d3d12_queue->Wait(rendered_fence12.Get(), rendered);
         if (FAILED(result)) {
             enabled = false;
             return result;
